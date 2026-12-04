@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,7 @@ import re
 import sys
 import time
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 import uuid
 
 import discord
@@ -52,8 +54,32 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "dick",
     ],
     "links": {
+        "enabled": True,
         "blockDiscordInvites": True,
-        "allowedDomains": [],
+        "allowlistOnly": True,
+        "allowedDomains": [
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+            "ytimg.com",
+            "tiktok.com",
+            "tiktokv.com",
+            "discord.com",
+            "discordapp.com",
+            "discordapp.net",
+            "tenor.com",
+            "giphy.com",
+            "imgur.com",
+            "google.com",
+            "wikipedia.org",
+            "github.com",
+            "reddit.com",
+            "redd.it",
+            "twitch.tv",
+            "spotify.com",
+            "steampowered.com",
+            "steamcommunity.com",
+        ],
         "blockedDomains": [
             "free-nitro-scam.example",
             "grabify.link",
@@ -82,6 +108,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         "timeoutThreshold": 3,
         "timeoutDurationMinutes": 10,
+    },
+    "tickets": {
+        "enabled": True,
+        "channelPrefix": "ticket-",
+        "purchasePrefix": "purchase-",
+        "supportPrefix": "support-",
+        "renameSupportChannel": False,
+        "initialDelaySeconds": 1.0,
+        "buyPingUsers": [
+            "furnaced_to_death",
+            "zks8",
+        ],
+        "supportPingUsers": [],
+        "supportPingRoles": [],
     },
 }
 
@@ -194,28 +234,80 @@ def load_config(
     return base
 
 
-def save_banned_words_override(
-    banned_words: list[str],
+def _normalize_domain(value: str | None) -> str:
+    """Normalize a user-supplied domain or URL into a bare lowercase hostname."""
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip().lower()
+    if not raw:
+        return ""
+    candidate = raw if "://" in raw else f"https://{raw}"
+    parsed = urlsplit(candidate)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def save_moderation_overrides(
+    *,
+    banned_words: list[str] | None = None,
+    allowed_domains: list[str] | None = None,
+    tickets_updates: dict[str, Any] | None = None,
     overrides_path: Path | str | None = None,
-) -> list[str]:
-    """Persist runtime banned-word updates to moderation_overrides.json."""
-    deduped = sorted(
-        {
-            w.strip().lower()
-            for w in banned_words
-            if isinstance(w, str) and w.strip()
-        }
-    )
+) -> dict[str, Any]:
+    """Persist runtime moderation overrides to moderation_overrides.json."""
     target = (
         Path(overrides_path)
         if overrides_path
         else (_resolve_data_dir() / "moderation_overrides.json")
     )
     existing = _read_json_if_exists(target) or {}
-    existing["bannedWords"] = deduped
+
+    if banned_words is not None:
+        existing["bannedWords"] = sorted(
+            {
+                w.strip().lower()
+                for w in banned_words
+                if isinstance(w, str) and w.strip()
+            }
+        )
+
+    if allowed_domains is not None:
+        links_override = existing.get("links")
+        if not isinstance(links_override, dict):
+            links_override = {}
+        links_override["allowedDomains"] = sorted(
+            {
+                dom
+                for dom in (_normalize_domain(d) for d in allowed_domains)
+                if dom
+            }
+        )
+        existing["links"] = links_override
+
+    if tickets_updates is not None:
+        tickets_override = existing.get("tickets")
+        if not isinstance(tickets_override, dict):
+            tickets_override = {}
+        tickets_override.update(tickets_updates)
+        existing["tickets"] = tickets_override
+
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return deduped
+    return existing
+
+
+def save_banned_words_override(
+    banned_words: list[str],
+    overrides_path: Path | str | None = None,
+) -> list[str]:
+    """Persist runtime banned-word updates to moderation_overrides.json."""
+    updated = save_moderation_overrides(
+        banned_words=banned_words,
+        overrides_path=overrides_path,
+    )
+    return list(updated.get("bannedWords", []))
 
 
 # ---------------------------------------------------------------------------
@@ -349,9 +441,90 @@ DISCORD_INVITE_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]+",
     re.IGNORECASE,
 )
-URL_HOST_RE = re.compile(r"https?://([^\s/:?#<>]+)", re.IGNORECASE)
+EXPLICIT_URL_RE = re.compile(r"https?://[^\s<>)\]\"]+", re.IGNORECASE)
+SCHEMELESS_URL_RE = re.compile(
+    r"(?<![\w@/.-])"
+    r"(?P<domain>"
+    r"www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+    r"|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?P<tld>[A-Za-z]{2,24})"
+    r")"
+    r"(?P<path>(?:/|\?|\#)[^\s<>)\]\"]*)?"
+    r"(?![\w-])",
+    re.IGNORECASE,
+)
+COMMON_WEB_TLDS = frozenset(
+    {
+        "com",
+        "net",
+        "org",
+        "edu",
+        "gov",
+        "io",
+        "co",
+        "me",
+        "tv",
+        "gg",
+        "be",
+        "ru",
+        "su",
+        "ua",
+        "by",
+        "kz",
+        "uk",
+        "de",
+        "fr",
+        "es",
+        "it",
+        "nl",
+        "pl",
+        "us",
+        "ca",
+        "au",
+        "jp",
+        "kr",
+        "cn",
+        "in",
+        "br",
+        "info",
+        "biz",
+        "xyz",
+        "site",
+        "online",
+        "top",
+        "club",
+        "shop",
+        "store",
+        "app",
+        "dev",
+        "ai",
+        "link",
+        "click",
+        "live",
+        "pro",
+        "cc",
+        "ws",
+        "to",
+        "ly",
+        "gl",
+        "vc",
+        "fm",
+        "im",
+        "mobi",
+        "name",
+        "tech",
+        "space",
+        "fun",
+        "lol",
+        "wtf",
+        "icu",
+        "vip",
+        "win",
+        "bet",
+        "porn",
+        "xxx",
+    }
+)
 DISCORD_SYNTAX_TAG_RE = re.compile(r"<@[!&]?\d+>|<#\d+>|<\s*/[A-Za-z0-9_-]+:\d+>")
-URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 MENTION_TAG_RE = re.compile(r"<@[!&]?\d+>")
 BROADCAST_MENTION_RE = re.compile(r"(?<!\w)@(?:everyone|here)(?!\w)", re.IGNORECASE)
 LEET_TOKEN_RE = re.compile(r"[\w@$!]+", re.UNICODE)
@@ -359,8 +532,55 @@ LEET_TOKEN_RE = re.compile(r"[\w@$!]+", re.UNICODE)
 
 def _domain_matches(hostname: str, domain: str) -> bool:
     host = hostname.lower().rstrip(".")
-    target = domain.lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    target = _normalize_domain(domain)
+    if not target:
+        return False
     return host == target or host.endswith(f".{target}")
+
+
+def _is_schemeless_link(match: re.Match[str]) -> bool:
+    domain = match.group("domain").lower()
+    tld = (match.group("tld") or "").lower()
+    has_path = bool(match.group("path"))
+    return domain.startswith("www.") or has_path or tld in COMMON_WEB_TLDS
+
+
+def _extract_link_hostnames(text: str) -> list[str]:
+    """Extract all URL hostnames from explicit (http/https) and schemeless links."""
+    hostnames: list[str] = []
+
+    def _mask_explicit(match: re.Match[str]) -> str:
+        raw_url = match.group(0).rstrip(".,;:!?")
+        try:
+            parsed = urlsplit(raw_url)
+            host = (parsed.hostname or "").lower().rstrip(".")
+        except ValueError:
+            host = ""
+        if host:
+            hostnames.append(host)
+        return " "
+
+    remainder = EXPLICIT_URL_RE.sub(_mask_explicit, text)
+
+    for match in SCHEMELESS_URL_RE.finditer(remainder):
+        if not _is_schemeless_link(match):
+            continue
+        domain = match.group("domain").lower().rstrip(".")
+        if domain:
+            hostnames.append(domain)
+
+    return hostnames
+
+
+def _strip_links(text: str) -> str:
+    """Remove detected links from prose before checking caps or character repetition."""
+    no_explicit = EXPLICIT_URL_RE.sub(" ", text)
+    return SCHEMELESS_URL_RE.sub(
+        lambda m: " " if _is_schemeless_link(m) else m.group(0),
+        no_explicit,
+    )
 
 
 @dataclass(frozen=True)
@@ -419,6 +639,34 @@ class ModerationFilter:
 
     def get_banned_words(self) -> list[str]:
         return list(self.config.get("bannedWords", []))
+
+    def get_allowed_domains(self) -> list[str]:
+        return list(self.config.get("links", {}).get("allowedDomains", []))
+
+    def add_allowed_domain(self, domain: str) -> str | None:
+        normalized = _normalize_domain(domain)
+        if not normalized or "." not in normalized:
+            return None
+        links_cfg = self.config.setdefault("links", {})
+        current = list(links_cfg.get("allowedDomains", []))
+        normalized_set = {_normalize_domain(d) for d in current}
+        if normalized in normalized_set:
+            return None
+        current.append(normalized)
+        links_cfg["allowedDomains"] = sorted({_normalize_domain(d) for d in current if _normalize_domain(d)})
+        return normalized
+
+    def remove_allowed_domain(self, domain: str) -> str | None:
+        normalized = _normalize_domain(domain)
+        if not normalized:
+            return None
+        links_cfg = self.config.setdefault("links", {})
+        current = list(links_cfg.get("allowedDomains", []))
+        updated = [d for d in current if _normalize_domain(d) != normalized]
+        if len(updated) == len(current):
+            return None
+        links_cfg["allowedDomains"] = updated
+        return normalized
 
     def evaluate_message(
         self,
@@ -480,9 +728,9 @@ class ModerationFilter:
                 sanitized_content=sanitized,
             )
 
-        # Strip Discord syntax tags and URLs before checking caps or repetition
+        # Strip Discord syntax tags and detected links before checking caps or repetition
         plain_prose = DISCORD_SYNTAX_TAG_RE.sub(" ", sanitized)
-        plain_prose = URL_RE.sub(" ", plain_prose)
+        plain_prose = _strip_links(plain_prose)
         plain_prose = " ".join(plain_prose.split())
 
         # 4. Excessive capital letters
@@ -566,20 +814,26 @@ class ModerationFilter:
 
     def _check_links(self, sanitized: str) -> tuple[str, str] | None:
         links_cfg = self.config.get("links", {})
+        if not links_cfg.get("enabled", True):
+            return None
+
         if links_cfg.get("blockDiscordInvites", True) and DISCORD_INVITE_RE.search(sanitized):
             return ("INVITE_LINK", "Posted an unauthorized Discord server invite link.")
 
         blocked_domains = links_cfg.get("blockedDomains", [])
         allowed_domains = links_cfg.get("allowedDomains", [])
-        if not blocked_domains:
-            return None
+        allowlist_only = bool(links_cfg.get("allowlistOnly", True))
 
-        for match in URL_HOST_RE.finditer(sanitized):
-            hostname = re.sub(r":\d+$", "", match.group(1)).lower()
-            if any(_domain_matches(hostname, allowed) for allowed in allowed_domains):
-                continue
+        for hostname in _extract_link_hostnames(sanitized):
             if any(_domain_matches(hostname, blocked) for blocked in blocked_domains):
                 return ("BLOCKED_LINK", "Posted a prohibited or suspicious link.")
+
+            is_allowed = any(_domain_matches(hostname, allowed) for allowed in allowed_domains)
+            if allowlist_only and not is_allowed:
+                return (
+                    "UNTRUSTED_LINK",
+                    "Posted an untrusted link. Only YouTube, TikTok, and trusted websites are allowed.",
+                )
 
         return None
 
@@ -827,6 +1081,310 @@ class WarningService:
 
 
 # ---------------------------------------------------------------------------
+# Ticket System (ticket-#### Auto-Prompt, Buy Rename & Staff Pings, Support)
+# ---------------------------------------------------------------------------
+
+
+def extract_ticket_number(
+    channel_name: str | None,
+    channel_prefix: str = "ticket-",
+) -> str | None:
+    """Return the numeric ticket ID if channel_name matches `<prefix><digits>`."""
+    if not isinstance(channel_name, str) or not channel_name:
+        return None
+    pattern = rf"^{re.escape(channel_prefix)}(\d+)$"
+    match = re.match(pattern, channel_name.strip(), re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def build_renamed_ticket_name(
+    channel_name: str | None,
+    target_prefix: str,
+    channel_prefix: str = "ticket-",
+) -> str | None:
+    """Build `<target_prefix><digits>` from a `ticket-####` channel name."""
+    ticket_number = extract_ticket_number(channel_name, channel_prefix)
+    if ticket_number is None:
+        return None
+    return f"{target_prefix}{ticket_number}"
+
+
+def _match_member_by_username(members: Any, clean_name: str) -> Any | None:
+    target = clean_name.lower()
+    for member in members or ():
+        candidates = (
+            getattr(member, "name", None),
+            getattr(member, "global_name", None),
+            getattr(member, "display_name", None),
+        )
+        if any(isinstance(c, str) and c.lower() == target for c in candidates):
+            return member
+    return None
+
+
+async def resolve_ticket_mentions(
+    guild: Any,
+    user_targets: list[str] | None,
+    role_targets: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve usernames/IDs and role names/IDs into Discord mention strings.
+
+    Returns (mentions, unresolved_usernames).
+    """
+    mentions: list[str] = []
+    unresolved: list[str] = []
+
+    for raw_target in user_targets or []:
+        if not isinstance(raw_target, str):
+            continue
+        cleaned = raw_target.strip()
+        if not cleaned:
+            continue
+
+        id_match = re.fullmatch(r"<@!?(\d+)>|(\d+)", cleaned)
+        if id_match:
+            user_id = id_match.group(1) or id_match.group(2)
+            mention = f"<@{user_id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+            continue
+
+        clean_name = cleaned.lstrip("@")
+        member = _match_member_by_username(getattr(guild, "members", ()), clean_name)
+
+        if member is None and hasattr(guild, "query_members"):
+            try:
+                queried = await guild.query_members(query=clean_name, limit=10)
+                member = _match_member_by_username(queried, clean_name)
+            except Exception:
+                member = None
+
+        if member is not None:
+            mention = f"<@{member.id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+            continue
+
+        # Fallback: check if a role matches the name
+        role_match = None
+        for role in getattr(guild, "roles", ()) or ():
+            if isinstance(getattr(role, "name", None), str) and role.name.lower() == clean_name.lower():
+                role_match = role
+                break
+
+        if role_match is not None:
+            mention = f"<@&{role_match.id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+        else:
+            unresolved.append(clean_name)
+            mentions.append(f"@{clean_name}")
+
+    for raw_role in role_targets or []:
+        if not isinstance(raw_role, str):
+            continue
+        cleaned = raw_role.strip()
+        if not cleaned:
+            continue
+
+        role_id_match = re.fullmatch(r"<@&(\d+)>|(\d+)", cleaned)
+        if role_id_match:
+            role_id = role_id_match.group(1) or role_id_match.group(2)
+            mention = f"<@&{role_id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+            continue
+
+        clean_role = cleaned.lstrip("@")
+        role_obj = None
+        for role in getattr(guild, "roles", ()) or ():
+            if isinstance(getattr(role, "name", None), str) and role.name.lower() == clean_role.lower():
+                role_obj = role
+                break
+
+        if role_obj is not None:
+            mention = f"<@&{role_obj.id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+        else:
+            mentions.append(f"@{clean_role}")
+
+    return mentions, unresolved
+
+
+class TicketCategoryView(discord.ui.View):
+    """Persistent Buy / Support category selector posted in ticket-#### channels."""
+
+    def __init__(self, bot: ModerationBot, *, disabled: bool = False) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        if disabled:
+            self.disable_all()
+
+    def disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    @discord.ui.button(
+        label="Buy",
+        style=discord.ButtonStyle.success,
+        emoji="🛒",
+        custom_id="ticket_system:buy",
+    )
+    async def buy_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button[TicketCategoryView],
+    ) -> None:
+        await self.handle_buy(interaction)
+
+    @discord.ui.button(
+        label="Support",
+        style=discord.ButtonStyle.primary,
+        emoji="🛠️",
+        custom_id="ticket_system:support",
+    )
+    async def support_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button[TicketCategoryView],
+    ) -> None:
+        await self.handle_support(interaction)
+
+    async def _disable_prompt_buttons(self, interaction: discord.Interaction) -> None:
+        if interaction.message is None:
+            return
+        try:
+            await interaction.message.edit(view=TicketCategoryView(self.bot, disabled=True))
+        except discord.DiscordException:
+            pass
+
+    async def handle_buy(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await self._disable_prompt_buttons(interaction)
+
+        channel = interaction.channel
+        guild = interaction.guild
+        tickets_cfg = self.bot.config.get("tickets", {})
+        channel_prefix = str(tickets_cfg.get("channelPrefix", "ticket-"))
+        purchase_prefix = str(tickets_cfg.get("purchasePrefix", "purchase-"))
+
+        renamed_to: str | None = None
+        if channel is not None and hasattr(channel, "edit") and hasattr(channel, "name"):
+            new_name = build_renamed_ticket_name(channel.name, purchase_prefix, channel_prefix)
+            if new_name and new_name != channel.name:
+                try:
+                    await channel.edit(
+                        name=new_name,
+                        reason=f"Ticket marked as Buy by {interaction.user}",
+                    )
+                    renamed_to = new_name
+                except discord.DiscordException as exc:
+                    LOGGER.warning(
+                        "Failed to rename ticket channel %s to %s: %s",
+                        channel.name,
+                        new_name,
+                        exc,
+                    )
+
+        buy_targets = list(tickets_cfg.get("buyPingUsers", ["furnaced_to_death", "zks8"]))
+        mentions, unresolved = await resolve_ticket_mentions(guild, buy_targets)
+        if unresolved:
+            LOGGER.warning(
+                "Could not resolve Buy ping username(s) %s to user IDs; "
+                "use `/tickets setbuypings` or enable ENABLE_MEMBERS_INTENT=true.",
+                unresolved,
+            )
+
+        ping_line = " ".join(mentions)
+        embed = discord.Embed(
+            title="🛒 Purchase Ticket",
+            description=(
+                f"{interaction.user.mention} selected **Buy**.\n"
+                "Please share what you would like to purchase and a seller will be with you shortly."
+            ),
+            color=discord.Color.green(),
+        )
+        if renamed_to:
+            embed.set_footer(text=f"Channel renamed to #{renamed_to}")
+
+        content = f"{ping_line} — New **Buy** ticket opened by {interaction.user.mention}!"
+        await interaction.followup.send(
+            content=content,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(
+                users=True,
+                roles=True,
+                everyone=False,
+            ),
+        )
+
+    async def handle_support(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await self._disable_prompt_buttons(interaction)
+
+        channel = interaction.channel
+        guild = interaction.guild
+        tickets_cfg = self.bot.config.get("tickets", {})
+        channel_prefix = str(tickets_cfg.get("channelPrefix", "ticket-"))
+        support_prefix = str(tickets_cfg.get("supportPrefix", "support-"))
+
+        renamed_to: str | None = None
+        if (
+            tickets_cfg.get("renameSupportChannel", False)
+            and channel is not None
+            and hasattr(channel, "edit")
+            and hasattr(channel, "name")
+        ):
+            new_name = build_renamed_ticket_name(channel.name, support_prefix, channel_prefix)
+            if new_name and new_name != channel.name:
+                try:
+                    await channel.edit(
+                        name=new_name,
+                        reason=f"Ticket marked as Support by {interaction.user}",
+                    )
+                    renamed_to = new_name
+                except discord.DiscordException as exc:
+                    LOGGER.warning(
+                        "Failed to rename support ticket channel %s to %s: %s",
+                        channel.name,
+                        new_name,
+                        exc,
+                    )
+
+        support_users = list(tickets_cfg.get("supportPingUsers", []))
+        support_roles = list(tickets_cfg.get("supportPingRoles", []))
+        mentions, _ = await resolve_ticket_mentions(guild, support_users, support_roles)
+
+        embed = discord.Embed(
+            title="🛠️ Support Ticket",
+            description=(
+                f"{interaction.user.mention} selected **Support**.\n"
+                "Please describe your issue in detail so our support team can assist you."
+            ),
+            color=discord.Color.blurple(),
+        )
+        if renamed_to:
+            embed.set_footer(text=f"Channel renamed to #{renamed_to}")
+
+        content = (
+            f"{' '.join(mentions)} — Support ticket opened by {interaction.user.mention}."
+            if mentions
+            else f"Support ticket opened by {interaction.user.mention}."
+        )
+        await interaction.followup.send(
+            content=content,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(
+                users=True,
+                roles=True,
+                everyone=False,
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
 # Discord Bot Client & Slash Commands
 # ---------------------------------------------------------------------------
 
@@ -844,11 +1402,13 @@ LOGGER = _configure_logging()
 
 
 class ModerationBot(commands.Bot):
-    """Discord bot with automated emoji-safe chat moderation and public warnings."""
+    """Discord bot with automated emoji-safe chat moderation, public warnings, and tickets."""
 
     def __init__(self, config: dict[str, Any]) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
+        if _parse_bool_env(os.environ.get("ENABLE_MEMBERS_INTENT")) is True:
+            intents.members = True
 
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.config = config
@@ -857,6 +1417,8 @@ class ModerationBot(commands.Bot):
         self.moderation_filter = ModerationFilter(config)
 
     async def setup_hook(self) -> None:
+        self.add_view(TicketCategoryView(self))
+
         guild_id_raw = os.environ.get("DISCORD_GUILD_ID", "").strip()
         try:
             if guild_id_raw.isdigit():
@@ -879,6 +1441,51 @@ class ModerationBot(commands.Bot):
             f"across {len(self.guilds)} guild(s).",
             flush=True,
         )
+
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
+        if not isinstance(channel, discord.TextChannel):
+            return
+        await self.handle_ticket_channel_created(channel)
+
+    async def handle_ticket_channel_created(self, channel: Any) -> bool:
+        tickets_cfg = self.config.get("tickets", {})
+        if not tickets_cfg.get("enabled", True):
+            return False
+
+        channel_prefix = str(tickets_cfg.get("channelPrefix", "ticket-"))
+        if extract_ticket_number(getattr(channel, "name", None), channel_prefix) is None:
+            return False
+
+        delay = float(tickets_cfg.get("initialDelaySeconds", 1.0))
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        if extract_ticket_number(getattr(channel, "name", None), channel_prefix) is None:
+            return False
+
+        prompt_embed = discord.Embed(
+            title="Ticket Category",
+            description=(
+                "Please choose an option below:\n"
+                "• **Buy** — Purchase inquiry (pings staff & renames ticket)\n"
+                "• **Support** — General help & support"
+            ),
+            color=discord.Color.blurple(),
+        )
+        try:
+            await channel.send(
+                content="What is the ticket for?",
+                embed=prompt_embed,
+                view=TicketCategoryView(self),
+            )
+            return True
+        except discord.DiscordException as exc:
+            LOGGER.warning(
+                "Could not send ticket prompt in #%s: %s",
+                getattr(channel, "name", channel),
+                exc,
+            )
+            return False
 
     async def on_message(self, message: discord.Message) -> None:
         await self.handle_moderation_message(message, is_edit=False)
@@ -1094,10 +1701,16 @@ def register_commands(bot: ModerationBot) -> None:
             value=str(len(bot.moderation_filter.get_banned_words())),
             inline=True,
         )
+        links_cfg = cfg.get("links", {})
+        allowlist_label = (
+            f"Allowlist Only ({len(bot.moderation_filter.get_allowed_domains())} trusted domains)"
+            if links_cfg.get("allowlistOnly", True)
+            else "Blocklist Only"
+        )
         embed.add_field(
-            name="Block Invites",
-            value=str(bool(cfg.get("links", {}).get("blockDiscordInvites", True))),
-            inline=True,
+            name="Link Filter",
+            value=f"{allowlist_label} | Invites Blocked: {bool(links_cfg.get('blockDiscordInvites', True))}",
+            inline=False,
         )
         embed.add_field(
             name="Delete Violations",
@@ -1198,6 +1811,79 @@ def register_commands(bot: ModerationBot) -> None:
         )
 
     @modfilter_group.command(
+        name="domains",
+        description="List all trusted website domains allowed by the link filter.",
+    )
+    async def modfilter_domains(interaction: discord.Interaction) -> None:
+        domains = bot.moderation_filter.get_allowed_domains()
+        if not domains:
+            await interaction.response.send_message(
+                "No trusted domains are currently configured.",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(
+            title="Trusted Allowed Domains (YouTube, TikTok & Trusted Sites)",
+            description="\n".join(f"• `{d}`" for d in domains),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text=f"Total trusted domains: {len(domains)}")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @modfilter_group.command(
+        name="adddomain",
+        description="Add a trusted website domain to the link allowlist.",
+    )
+    @app_commands.describe(domain="Domain or URL to trust (e.g. twitch.tv)")
+    async def modfilter_adddomain(
+        interaction: discord.Interaction,
+        domain: app_commands.Range[str, 3, 120],
+    ) -> None:
+        added = bot.moderation_filter.add_allowed_domain(domain)
+        if not added:
+            await interaction.response.send_message(
+                f"`{domain.strip().lower()}` is invalid or already in the trusted domains list.",
+                ephemeral=True,
+            )
+            return
+
+        save_moderation_overrides(
+            allowed_domains=bot.moderation_filter.get_allowed_domains(),
+            overrides_path=bot.config.get("overridesPath"),
+        )
+        await interaction.response.send_message(
+            f"Added `{added}` to the trusted website allowlist.",
+            ephemeral=True,
+        )
+
+    @modfilter_group.command(
+        name="removedomain",
+        description="Remove a website domain from the trusted allowlist.",
+    )
+    @app_commands.describe(domain="Domain to remove from the allowlist")
+    async def modfilter_removedomain(
+        interaction: discord.Interaction,
+        domain: app_commands.Range[str, 3, 120],
+    ) -> None:
+        removed = bot.moderation_filter.remove_allowed_domain(domain)
+        if not removed:
+            await interaction.response.send_message(
+                f"`{domain.strip().lower()}` was not found in the trusted domains list.",
+                ephemeral=True,
+            )
+            return
+
+        save_moderation_overrides(
+            allowed_domains=bot.moderation_filter.get_allowed_domains(),
+            overrides_path=bot.config.get("overridesPath"),
+        )
+        await interaction.response.send_message(
+            f"Removed `{removed}` from the trusted website allowlist.",
+            ephemeral=True,
+        )
+
+    @modfilter_group.command(
         name="test",
         description="Dry-run a sample message against the emoji-safe moderation filter.",
     )
@@ -1236,6 +1922,126 @@ def register_commands(bot: ModerationBot) -> None:
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     bot.tree.add_command(modfilter_group)
+
+    tickets_group = app_commands.Group(
+        name="tickets",
+        description="Inspect and configure automated ticket-#### triage & staff pings.",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
+    )
+
+    @tickets_group.command(
+        name="status",
+        description="Show current ticket system configuration and ping targets.",
+    )
+    async def tickets_status(interaction: discord.Interaction) -> None:
+        tcfg = bot.config.get("tickets", {})
+        buy_pings = tcfg.get("buyPingUsers", [])
+        support_users = tcfg.get("supportPingUsers", [])
+        support_roles = tcfg.get("supportPingRoles", [])
+
+        embed = discord.Embed(
+            title="Ticket System Status",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(
+            name="Enabled",
+            value=str(bool(tcfg.get("enabled", True))),
+            inline=True,
+        )
+        embed.add_field(
+            name="Trigger Pattern",
+            value=f"`{tcfg.get('channelPrefix', 'ticket-')}####`",
+            inline=True,
+        )
+        embed.add_field(
+            name="Buy Rename Prefix",
+            value=f"`{tcfg.get('purchasePrefix', 'purchase-')}####`",
+            inline=True,
+        )
+        embed.add_field(
+            name="Buy Ping Targets",
+            value=", ".join(f"`{u}`" for u in buy_pings) if buy_pings else "None",
+            inline=False,
+        )
+        embed.add_field(
+            name="Support Ping Targets",
+            value=(
+                ", ".join([*(f"`{u}`" for u in support_users), *(f"`role:{r}`" for r in support_roles)])
+                or "None"
+            ),
+            inline=False,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @tickets_group.command(
+        name="setbuypings",
+        description="Set the exact members to ping when a buyer clicks Buy.",
+    )
+    @app_commands.describe(
+        user1="First staff member to ping on Buy",
+        user2="Second staff member to ping on Buy (optional)",
+        user3="Third staff member to ping on Buy (optional)",
+    )
+    async def tickets_setbuypings(
+        interaction: discord.Interaction,
+        user1: discord.Member,
+        user2: discord.Member | None = None,
+        user3: discord.Member | None = None,
+    ) -> None:
+        selected = [u for u in (user1, user2, user3) if u is not None]
+        user_ids = list(dict.fromkeys(str(u.id) for u in selected))
+        bot.config.setdefault("tickets", {})["buyPingUsers"] = user_ids
+        save_moderation_overrides(
+            tickets_updates={"buyPingUsers": user_ids},
+            overrides_path=bot.config.get("overridesPath"),
+        )
+        mentions = " ".join(u.mention for u in selected)
+        await interaction.response.send_message(
+            f"Updated **Buy** ticket pings to: {mentions}",
+            ephemeral=True,
+        )
+
+    @tickets_group.command(
+        name="setsupportpings",
+        description="Configure optional role or member to ping when Support is clicked.",
+    )
+    @app_commands.describe(
+        role="Support role to ping (omit both options to clear support pings)",
+        user="Support member to ping (optional)",
+    )
+    async def tickets_setsupportpings(
+        interaction: discord.Interaction,
+        role: discord.Role | None = None,
+        user: discord.Member | None = None,
+    ) -> None:
+        role_ids = [str(role.id)] if role is not None else []
+        user_ids = [str(user.id)] if user is not None else []
+        tickets_cfg = bot.config.setdefault("tickets", {})
+        tickets_cfg["supportPingRoles"] = role_ids
+        tickets_cfg["supportPingUsers"] = user_ids
+        save_moderation_overrides(
+            tickets_updates={
+                "supportPingRoles": role_ids,
+                "supportPingUsers": user_ids,
+            },
+            overrides_path=bot.config.get("overridesPath"),
+        )
+
+        if not role_ids and not user_ids:
+            await interaction.response.send_message(
+                "Cleared **Support** ticket pings.",
+                ephemeral=True,
+            )
+            return
+
+        targets = [*( [role.mention] if role else [] ), *( [user.mention] if user else [] )]
+        await interaction.response.send_message(
+            f"Updated **Support** ticket pings to: {' '.join(targets)}",
+            ephemeral=True,
+        )
+
+    bot.tree.add_command(tickets_group)
 
     @bot.tree.error
     async def on_app_command_error(
