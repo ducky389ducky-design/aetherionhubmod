@@ -111,6 +111,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "tickets": {
         "enabled": True,
+        "categoryIds": [
+            "1562157912443584624",
+        ],
         "channelPrefix": "ticket-",
         "purchasePrefix": "purchase-",
         "supportPrefix": "support-",
@@ -1085,6 +1088,27 @@ class WarningService:
 # ---------------------------------------------------------------------------
 
 
+def get_configured_ticket_category_ids(tickets_cfg: dict[str, Any]) -> set[str]:
+    """Return all configured Discord category IDs where new channels trigger tickets."""
+    ids: set[str] = set()
+    raw_list = tickets_cfg.get("categoryIds", [])
+    if isinstance(raw_list, (list, tuple, set)):
+        for item in raw_list:
+            val = str(item).strip()
+            if val:
+                ids.add(val)
+
+    single_id = tickets_cfg.get("categoryId")
+    if single_id is not None and str(single_id).strip():
+        ids.add(str(single_id).strip())
+
+    env_cat = os.environ.get("TICKET_CATEGORY_ID", "").strip()
+    if env_cat:
+        ids.add(env_cat)
+
+    return ids
+
+
 def extract_ticket_number(
     channel_name: str | None,
     channel_prefix: str = "ticket-",
@@ -1097,16 +1121,54 @@ def extract_ticket_number(
     return match.group(1) if match else None
 
 
+def is_ticket_channel(channel: Any, tickets_cfg: dict[str, Any]) -> bool:
+    """Return True if the channel is in a watched ticket category or matches `ticket-####`."""
+    cat_id = getattr(channel, "category_id", None)
+    if cat_id is None:
+        cat_obj = getattr(channel, "category", None)
+        cat_id = getattr(cat_obj, "id", None)
+
+    watched_categories = get_configured_ticket_category_ids(tickets_cfg)
+    if cat_id is not None and str(cat_id) in watched_categories:
+        return True
+
+    channel_prefix = str(tickets_cfg.get("channelPrefix", "ticket-"))
+    return extract_ticket_number(getattr(channel, "name", None), channel_prefix) is not None
+
+
 def build_renamed_ticket_name(
     channel_name: str | None,
     target_prefix: str,
     channel_prefix: str = "ticket-",
+    *,
+    allow_fallback: bool = False,
 ) -> str | None:
-    """Build `<target_prefix><digits>` from a `ticket-####` channel name."""
-    ticket_number = extract_ticket_number(channel_name, channel_prefix)
-    if ticket_number is None:
+    """Build `<target_prefix><suffix>` from a ticket channel name."""
+    if not isinstance(channel_name, str) or not channel_name.strip():
         return None
-    return f"{target_prefix}{ticket_number}"
+
+    clean = channel_name.strip()
+    if clean.lower().startswith(target_prefix.lower()):
+        return None
+
+    ticket_number = extract_ticket_number(clean, channel_prefix)
+    if ticket_number is not None:
+        return f"{target_prefix}{ticket_number}"[:100]
+
+    prefix_match = re.search(rf"{re.escape(channel_prefix)}(.+)$", clean, re.IGNORECASE)
+    if prefix_match:
+        suffix = prefix_match.group(1).lstrip("-_")
+        if suffix:
+            return f"{target_prefix}{suffix}"[:100]
+
+    trailing_digits = re.search(r"[-_](\d+)$", clean)
+    if trailing_digits:
+        return f"{target_prefix}{trailing_digits.group(1)}"[:100]
+
+    if allow_fallback:
+        return f"{target_prefix}{clean}"[:100]
+
+    return None
 
 
 def _match_member_by_username(members: Any, clean_name: str) -> Any | None:
@@ -1272,7 +1334,12 @@ class TicketCategoryView(discord.ui.View):
 
         renamed_to: str | None = None
         if channel is not None and hasattr(channel, "edit") and hasattr(channel, "name"):
-            new_name = build_renamed_ticket_name(channel.name, purchase_prefix, channel_prefix)
+            new_name = build_renamed_ticket_name(
+                channel.name,
+                purchase_prefix,
+                channel_prefix,
+                allow_fallback=True,
+            )
             if new_name and new_name != channel.name:
                 try:
                     await channel.edit(
@@ -1337,7 +1404,12 @@ class TicketCategoryView(discord.ui.View):
             and hasattr(channel, "edit")
             and hasattr(channel, "name")
         ):
-            new_name = build_renamed_ticket_name(channel.name, support_prefix, channel_prefix)
+            new_name = build_renamed_ticket_name(
+                channel.name,
+                support_prefix,
+                channel_prefix,
+                allow_fallback=True,
+            )
             if new_name and new_name != channel.name:
                 try:
                     await channel.edit(
@@ -1415,6 +1487,7 @@ class ModerationBot(commands.Bot):
         self.warning_store = WarningStore(config["warningsFilePath"])
         self.warning_service = WarningService(self.warning_store, config)
         self.moderation_filter = ModerationFilter(config)
+        self._prompted_ticket_channels: set[int] = set()
 
     async def setup_hook(self) -> None:
         self.add_view(TicketCategoryView(self))
@@ -1441,26 +1514,94 @@ class ModerationBot(commands.Bot):
             f"across {len(self.guilds)} guild(s).",
             flush=True,
         )
+        for cat_id_str in sorted(
+            get_configured_ticket_category_ids(self.config.get("tickets", {}))
+        ):
+            if not cat_id_str.isdigit():
+                continue
+            cat = self.get_channel(int(cat_id_str))
+            if cat is None:
+                LOGGER.warning(
+                    "Watched ticket category %s is not visible in cache. "
+                    "If it is private, grant the bot role 'View Channel', 'Send Messages', "
+                    "'Embed Links', and 'Manage Channels' permissions on that category.",
+                    cat_id_str,
+                )
+            else:
+                LOGGER.info(
+                    "Watching ticket category #%s (ID: %s).",
+                    getattr(cat, "name", cat_id_str),
+                    cat_id_str,
+                )
+                me = getattr(cat.guild, "me", None)
+                if me is not None and hasattr(cat, "permissions_for"):
+                    perms = cat.permissions_for(me)
+                    missing = [
+                        label
+                        for ok, label in (
+                            (perms.view_channel, "View Channel"),
+                            (perms.send_messages, "Send Messages"),
+                            (perms.embed_links, "Embed Links"),
+                            (perms.manage_channels, "Manage Channels"),
+                        )
+                        if not ok
+                    ]
+                    if missing:
+                        LOGGER.warning(
+                            "Missing permission(s) %s on ticket category #%s (%s).",
+                            ", ".join(missing),
+                            getattr(cat, "name", cat_id_str),
+                            cat_id_str,
+                        )
 
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
         if not isinstance(channel, discord.TextChannel):
             return
         await self.handle_ticket_channel_created(channel)
 
+    async def on_guild_channel_update(
+        self,
+        before: discord.abc.GuildChannel,
+        after: discord.abc.GuildChannel,
+    ) -> None:
+        if not isinstance(after, discord.TextChannel):
+            return
+        if getattr(before, "category_id", None) == getattr(after, "category_id", None):
+            return
+        tickets_cfg = self.config.get("tickets", {})
+        watched_categories = get_configured_ticket_category_ids(tickets_cfg)
+        after_cat = getattr(after, "category_id", None)
+        if after_cat is None or str(after_cat) not in watched_categories:
+            return
+        created_at = getattr(after, "created_at", None)
+        if created_at is not None:
+            age_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
+            if age_seconds > 60:
+                return
+        await self.handle_ticket_channel_created(after)
+
     async def handle_ticket_channel_created(self, channel: Any) -> bool:
         tickets_cfg = self.config.get("tickets", {})
         if not tickets_cfg.get("enabled", True):
             return False
 
-        channel_prefix = str(tickets_cfg.get("channelPrefix", "ticket-"))
-        if extract_ticket_number(getattr(channel, "name", None), channel_prefix) is None:
+        channel_id = getattr(channel, "id", None)
+        if channel_id is not None and channel_id in self._prompted_ticket_channels:
             return False
+
+        if not is_ticket_channel(channel, tickets_cfg):
+            return False
+
+        if channel_id is not None:
+            self._prompted_ticket_channels.add(channel_id)
 
         delay = float(tickets_cfg.get("initialDelaySeconds", 1.0))
         if delay > 0:
             await asyncio.sleep(delay)
 
-        if extract_ticket_number(getattr(channel, "name", None), channel_prefix) is None:
+        if not is_ticket_channel(channel, tickets_cfg):
+            if channel_id is not None:
+                self._prompted_ticket_channels.discard(channel_id)
             return False
 
         prompt_embed = discord.Embed(
@@ -1480,6 +1621,8 @@ class ModerationBot(commands.Bot):
             )
             return True
         except discord.DiscordException as exc:
+            if channel_id is not None:
+                self._prompted_ticket_channels.discard(channel_id)
             LOGGER.warning(
                 "Could not send ticket prompt in #%s: %s",
                 getattr(channel, "name", channel),
@@ -1939,6 +2082,7 @@ def register_commands(bot: ModerationBot) -> None:
         buy_pings = tcfg.get("buyPingUsers", [])
         support_users = tcfg.get("supportPingUsers", [])
         support_roles = tcfg.get("supportPingRoles", [])
+        category_ids = sorted(get_configured_ticket_category_ids(tcfg))
 
         embed = discord.Embed(
             title="Ticket System Status",
@@ -1960,6 +2104,11 @@ def register_commands(bot: ModerationBot) -> None:
             inline=True,
         )
         embed.add_field(
+            name="Watched Category IDs",
+            value=", ".join(f"`{cid}`" for cid in category_ids) if category_ids else "None",
+            inline=False,
+        )
+        embed.add_field(
             name="Buy Ping Targets",
             value=", ".join(f"`{u}`" for u in buy_pings) if buy_pings else "None",
             inline=False,
@@ -1973,6 +2122,26 @@ def register_commands(bot: ModerationBot) -> None:
             inline=False,
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @tickets_group.command(
+        name="setcategory",
+        description="Set the Discord category where any newly created channel starts a ticket.",
+    )
+    @app_commands.describe(category="Category channel to watch for new ticket channels")
+    async def tickets_setcategory(
+        interaction: discord.Interaction,
+        category: discord.CategoryChannel,
+    ) -> None:
+        cat_ids = [str(category.id)]
+        bot.config.setdefault("tickets", {})["categoryIds"] = cat_ids
+        save_moderation_overrides(
+            tickets_updates={"categoryIds": cat_ids},
+            overrides_path=bot.config.get("overridesPath"),
+        )
+        await interaction.response.send_message(
+            f"Updated watched ticket category to **{category.name}** (`{category.id}`).",
+            ephemeral=True,
+        )
 
     @tickets_group.command(
         name="setbuypings",
